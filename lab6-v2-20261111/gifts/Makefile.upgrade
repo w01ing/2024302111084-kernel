@@ -1,0 +1,45 @@
+# 预置构建配置 —— lab6 Makefile 升级集成片段（磁盘镜像制作与 VirtIO 挂载；v2）
+#
+# 用途：
+#   1) 将用户程序从 user-flat/*.elf 剥离调试符号生成精简 ELF 可执行文件 user/_%，
+#      供 mkfs 打包进根目录（如 /sh、/echo、/fsstress、/cat、/crashtest），避免含 -ggdb
+#      的调试段撑爆 FSSIZE=2000 块容量上限，同时适配阶段四的 ELF exec 加载器；
+#   2) 编译宿主机工具 mkfs/mkfs（直接包含 kernel/course_sid.h 读取 LAB6_LOG_BLOCKS）；
+#   3) 为 QEMU 追加 VirtIO v2 MMIO 磁盘设备挂载参数，并令 make qemu 自动构建 fs.img。
+#
+# 合并方式（分两处放入 Makefile）：
+#   1) 将 support/tests/{fsstress.c,cat.c,crashtest.c} 拷入 user/；
+#   2) 【第一处】将 `UPROGS += fsstress cat crashtest` 紧接在原有 `UPROGS` 定义行之后
+#      （必须位于 `kernel/userimg.S:` 规则之前，避免阶段一至三尚未移除 userimg.o 时先决条件不一致）；
+#   3) 【第二处】删除前序实验为 inject_uart.py 临时占位的全零 `fs.img:`（dd if=/dev/zero）规则，
+#      将下方 HOSTCC 至 `qemu: fs.img` 片段放在 `# 验收环境固定` 行之前；
+#   4) 在 clean-extra 的 rm -rf 列表中补充 `user/_* mkfs/mkfs fs.img`。
+
+# --- 第一处：紧接在原有 UPROGS 定义之后追加 ---
+UPROGS += fsstress cat crashtest
+
+# --- 第二处：放在 `# 验收环境固定` 行之前（替换原 dd 全零 fs.img 规则）---
+HOSTCC ?= cc
+
+QEMUOPTS_FS = -global virtio-mmio.force-legacy=false \
+              -drive file=fs.img,if=none,format=raw,id=x0 \
+              -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+QEMU += $(QEMUOPTS_FS)
+
+# 保留中间产物 user-flat/%.bin，防止先执行 make fs.img 时被 GNU Make 自动清理
+.PRECIOUS: user-flat/%.bin
+
+# 从 user-flat/%.elf 剥离调试段生成精简 ELF 可执行文件 user/_%（匹配 mkfs 的 "user/_name" 规则）
+user/_%: user-flat/%.bin
+	$(OBJCOPY) -S user-flat/$*.elf $@
+
+mkfs/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h kernel/types.h kernel/stat.h kernel/course_sid.h
+	mkdir -p mkfs
+	$(HOSTCC) -Wall -Werror -I. -o mkfs/mkfs mkfs/mkfs.c
+
+fs.img: mkfs/mkfs $(patsubst %,user/_%,$(UPROGS))
+	./mkfs/mkfs fs.img $(patsubst %,user/_%,$(UPROGS))
+
+fsimg: fs.img
+
+qemu: fs.img

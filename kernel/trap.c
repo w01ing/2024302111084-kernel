@@ -129,13 +129,41 @@ usertrap(void)
 
   // ---- 分支四：用户态 store page fault，尝试分离合法 COW 页 ----
   } else if (cause == 15) {
+    /*
+     * scause=15 只说明发生了 store page fault，不能直接认定它是 COW。
+     * cow_alloc 还会检查 PTE_V/PTE_U/PTE_COW：合法 COW 写被修复后重试
+     * 原指令；代码页、guard page、越界地址写入则返回失败并杀死进程。
+     */
+
+    // 如果当前配置不是“静默丢弃 kill 信号”的语义（LAB5_KILL_SEMANTICS == 0）
+    // 且进程已经被标记为需要终止，直接让进程退出。
+    // 这里主要是为了防止一个已经被 kill 的进程继续执行 trap 逻辑。
     if (LAB5_KILL_SEMANTICS == 0 && p->killed)
       proc_exit(-1);
+
+    // 调用 cow_alloc 尝试处理写时复制。
+    // r_stval() 获取的是触发缺页异常的虚拟地址（即用户想写的那个地址）。
+    //
+    // cow_alloc 内部会做严格检查：
+    //   - 如果该 PTE 不存在（PTE_V=0），说明是野指针/未分配，报错。
+    //   - 如果不是用户页（PTE_U=0），说明用户态越权访问了内核页，报错。
+    //   - 如果没有 COW 标记（PTE_COW=0），说明不是写时复制页（比如是只读的代码段、guard page），报错。
+    // 如果检查通过，cow_alloc 会分配新物理页、拷贝数据、更新 PTE 为可写（W=1）。
+    // 返回 0 表示修复成功，usertrap 返回后会重新执行刚才失败的写指令。
     if (cow_alloc(p->pagetable, r_stval()) < 0) {
+
+      // 走到这里说明 cow_alloc 拒绝了这次写操作（非法写）。
+      // 打印错误日志：
+      //   sepc：发生异常时的用户态程序计数器（PC），即那条执行失败的写指令地址。
+      //   stval：引发异常的虚拟地址。
       printf("user COW fault rejected sepc=%lx stval=%lx\n",
              r_sepc(), r_stval());
+
+      // 将进程标记为 killed，在 usertrap 最终返回用户态之前，
+      // 会检查 p->killed 并让该进程退出，防止非法访问破坏系统。
       p->killed = 1;
     }
+
 
   // ---- 分支五：其他异常/缺页 ----
   } else {

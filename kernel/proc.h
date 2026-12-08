@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "trap.h"
 
+struct file;
+struct inode;
+
 struct context {
   uint64 ra;
   uint64 sp;
@@ -42,6 +45,8 @@ struct proc {
   struct trapframe *trapframe;
   struct context context;
   char name[16];
+  struct file *ofile[NOFILE];
+  struct inode *cwd;
 
   int cpu_ticks;
   int last_slice_ticks;
@@ -51,7 +56,9 @@ struct proc {
   int mlfq_level;
   int priority;
   int wait_ticks;
+  /* LAB5：本进程实际分配并复制过的 COW 页数；原地恢复写权限不计数。 */
   uint64 cow_copies;
+  /* LAB5：保证达到个性化复制预算时只打印一次降级告警。 */
   int cow_budget_warned;
 };
 

@@ -4,6 +4,9 @@ LD   = riscv64-unknown-elf-ld
 OBJCOPY ?= riscv64-unknown-elf-objcopy
 CFLAGS = -Wall -Werror -O -std=gnu99 -mcmodel=medany -ffreestanding \
          -nostdlib -fno-common -ggdb -march=rv64gc -fno-stack-protector -fno-pie
+ifeq ($(LAB6_SELFTEST),1)
+CFLAGS += -DLAB6_SELFTEST
+endif
 QEMU = qemu-system-riscv64
 
 # User binaries share temporary user-flat objects in the inherited build rule.
@@ -14,6 +17,8 @@ UPROGS = sh hi spin badaccess memcap guardtest crosscopy
 UPROGS += bench lottery_test stride_test
 UPROGS += alt lottery_observe lottery_reticket lottery_dynamic
 UPROGS += zerocopy cowpair echo cowtest
+UPROGS += fsstress cat crashtest fstest
+FSPROGS = $(filter-out lottery_observe lottery_reticket lottery_dynamic,$(UPROGS))
 
 # LAB2-STAGE4：用户程序使用与内核一致的 freestanding RISC-V 选项，
 # 额外的 -I. 让 user/*.c 能找到根目录下的 kernel/*.h。
@@ -33,8 +38,10 @@ UFLAGS = -Wall -Werror -O -std=gnu99 -mcmodel=medany -ffreestanding \
 # 的汇编跳板，替换 Lab2 中仅用于固定地址空间的赠送 trampoline 对象。
 OBJS = kernel/entry.o kernel/start.o kernel/console.o kernel/printf.o \
        kernel/main.o kernel/trap.o kernel/syscall.o kernel/exec.o \
-       kernel/vm.o kernel/spinlock.o kernel/userimg.o kernel/trampoline.o \
-       kernel/swtch.o
+       kernel/vm.o kernel/spinlock.o kernel/trampoline.o \
+       kernel/swtch.o kernel/string.o kernel/sleeplock.o kernel/bio.o \
+       kernel/log.o kernel/fs.o kernel/file.o kernel/sysfile.o \
+       kernel/virtio_disk.o kernel/crash.o
 
 kernel/kernel: $(OBJS) kernel/kernel.ld
 	$(LD) -T kernel/kernel.ld -o $@ $(OBJS)
@@ -77,10 +84,46 @@ kernel/userimg.S: Makefile $(addprefix user-flat/,$(UPROGS:=.bin))
 	printf ' .quad 0\n .quad 0\n' >> $@.tmp
 	mv $@.tmp $@
 
+HOSTCC ?= cc
+
+QEMUOPTS_FS = -global virtio-mmio.force-legacy=false \
+              -drive file=fs.img,if=none,format=raw,id=x0 \
+              -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+
+.PRECIOUS: user-flat/%.bin user-flat/%.elf
+
+user/_%: user-flat/%.bin
+	$(OBJCOPY) -S user-flat/$*.elf $@
+
+mkfs/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h kernel/types.h kernel/stat.h kernel/course_sid.h
+	mkdir -p mkfs
+	$(HOSTCC) -Wall -Werror -I. -o $@ mkfs/mkfs.c
+
+fs.img: mkfs/mkfs $(patsubst %,user/_%,$(FSPROGS))
+	./mkfs/mkfs fs.img $(patsubst %,user/_%,$(FSPROGS))
+
+fsimg: fs.img
+
+# 断电恢复测试专用：只有 crash_at() 打印断电标记后才重新启动。
+# 手动 Ctrl-A X 不产生该标记，因此可以正常退出测试循环。
+qemu-crash: kernel/kernel fs.img
+	@log=$$(mktemp /tmp/xv6-qemu-crash.XXXXXX); \
+	trap 'rm -f "$$log"' 0 1 2 15; \
+	while :; do \
+	  : > "$$log"; \
+	  $(QEMU) -machine virt -bios none -kernel kernel/kernel -nographic \
+	    -action reboot=shutdown $(QEMUOPTS_FS) 2>&1 | tee "$$log"; \
+	  if tr -d '.' < "$$log" | \
+	      grep -q '\[crash\] injecting power-off'; then \
+	    continue; \
+	  fi; \
+	  break; \
+	done
+
 # 验收环境固定(排雷环节禁止改动本行以下内容)
-qemu: kernel/kernel
-	$(QEMU) -machine virt -bios none -kernel kernel/kernel -nographic
+qemu: kernel/kernel fs.img
+	$(QEMU) -machine virt -bios none -kernel kernel/kernel -nographic $(QEMUOPTS_FS)
 
 clean:
 	rm -f kernel/*.o kernel/kernel kernel/userimg.S user/usys.S
-	rm -rf user-flat
+	rm -rf user-flat user/_* mkfs/mkfs fs.img

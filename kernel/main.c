@@ -27,6 +27,7 @@
 /* LAB2-STAGE3：启动 UART 接收中断和 PLIC 外部中断通路。 */
 #include "console.h"
 #include "vm.h"
+#include "defs.h"
 
 /* 本项目自己实现的最小 printf。 */
 extern void printf(const char *fmt, ...);
@@ -295,7 +296,7 @@ main(void)
    * 内核侧字段；随后 main() 填写用户侧初始字段，再由 usertrapret()
    * 进入 trampoline/userret。
    */
-  printf("lab2 stage4: loading embedded user programs\n");
+  printf("lab6: loading user programs from fs.img\n");
   /*
    * LAB2-STAGE3：当前仍处于 satp=0 的启动直映阶段，先完成一次
    * UART/PLIC 硬件初始化；随后 trap_init() 切换到带 MMIO 映射的
@@ -331,6 +332,10 @@ main(void)
    * 打开 S 态外部中断后，第一次 sret 就能进入用户 read。
    */
   procinit();
+  binit();
+  iinit();
+  fileinit();
+  virtio_disk_init();
   userinit(); 
   timerinit();
   w_sie(r_sie() | SIE_SEIE | SIE_STIE);//S 态外部中断使能&S 态定时器中断使能

@@ -27,11 +27,17 @@ void *kalloc(void);
 void kfree(void *pa);
 /* 返回空闲页数量，供自测和 OOM 回滚测试使用。 */
 uint64 vm_free_count(void);
-/* LAB5：全局物理页引用计数与观测接口。 */
+/*
+ * LAB5：物理页引用计数与观测接口。
+ * kref_inc 用于新增一条用户页表映射；所有解除映射统一通过 kfree
+ * 递减引用，只有最后一个引用消失时页面才真正回到 freelist。
+ */
 uint64 kfree_count(void);
 void kref_inc(uint64 pa);
 uint16 kref_get(uint64 pa);
+/* pmc(1) 的数据源：当前 refcnt > 1 的物理页数量。 */
 uint64 kshared_count(void);
+/* pmc(0) 的数据源：系统启动以来真正复制物理页的累计次数。 */
 uint64 kcow_copy_count(void);
 void kref_selftest(void);
 
@@ -49,9 +55,9 @@ int mappages(pagetable_t pt, uint64 va, uint64 size, uint64 pa, uint64 perm);
 int vm_map(pagetable_t pt, uint64 va, uint64 size, uint64 pa, uint64 perm);
 /* 删除叶子映射；do_free 控制是否释放映射的物理页。 */
 int vm_unmap(pagetable_t pt, uint64 va, uint64 npages, int do_free);
-/* 以只读共享/COW 方式把源用户空间映射到目标页表。 */
+/* fork 使用：以只读共享/COW 方式把源用户空间映射到目标页表。 */
 int vm_copy(pagetable_t dst, pagetable_t src, uint64 sz);
-/* 分离一个 COW 写入页；独占页直接恢复写权限。 */
+/* 分离一个 COW 写入页；refcnt==1 的独占页直接恢复写权限。 */
 int cow_alloc(pagetable_t pt, uint64 va);
 /* 校验用户区间权限；写校验会先分离 COW 页。 */
 int uvm_check_range(pagetable_t pt, uint64 va, uint64 len, uint64 want_perm);

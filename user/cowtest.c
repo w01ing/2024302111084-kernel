@@ -12,6 +12,10 @@
 static int
 test_budget(void)
 {
+  /*
+   * 固定用户堆容不下 236 个页同时存在，因此用 32 页重复 fork 多轮。
+   * 每轮子进程保持共享，父进程逐页写，确保累计真实复制越过预算线。
+   */
   int rounds = (LAB5_COW_BUDGET + BUDGET_BATCH_PAGES - 1) /
                BUDGET_BATCH_PAGES;
   int bytes = BUDGET_BATCH_PAGES * PGSIZE;
@@ -62,6 +66,7 @@ test_budget(void)
 static int
 test_single_page_rounds(void)
 {
+  /* 同一堆页反复 fork/写/回收，检查 refcnt 和 pmc(1) 每轮都能守恒。 */
   char *page = sbrk(PGSIZE);
   if (page == SBRK_ERROR) {
     printf("COWTEST-1 FAIL: sbrk\n");
@@ -104,6 +109,7 @@ test_single_page_rounds(void)
 static int
 test_concurrent_children(void)
 {
+  /* 多个子进程同时持有并写同一原始页，退出后共享页数必须归零。 */
   char *page = sbrk(PGSIZE);
   if (page == SBRK_ERROR) {
     printf("COWTEST-2 FAIL: sbrk\n");
@@ -150,6 +156,7 @@ test_concurrent_children(void)
 static int
 test_readonly_code(void)
 {
+  /* 地址 0 是 R-X 代码页但没有 PTE_COW，写入必须被拒绝而非 COW 化。 */
   int pid = fork();
   if (pid < 0) {
     printf("COWTEST-3 FAIL: fork\n");
@@ -173,6 +180,7 @@ test_readonly_code(void)
 static int
 test_exec(void)
 {
+  /* 先验证三种非法用户指针，再由子进程 exec echo 检查 argc/argv 布局。 */
   char *normal_argv[] = { "hi", 0 };
   char *bad_string_argv[] = { "hi", BAD_USER_ADDR, 0 };
   if (exec(BAD_USER_ADDR, normal_argv) != -1 ||

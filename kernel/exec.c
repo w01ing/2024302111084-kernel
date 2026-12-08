@@ -8,16 +8,16 @@
 #include "spinlock.h"
 #include "trap.h"
 #include "vm.h"
+#include "defs.h"
+#include "file.h"
+#include "fs.h"
+#include "elf.h"
 
-#define IMAGE_MAX (128 * 1024UL)
 #define USER_STACK_PAGE 0x40000UL
 #define USER_STACK_TOP  (USER_STACK_PAGE + PGSIZE)
 #define STRIDE_BIG 1000000UL
 #define TIMER_INTERVAL 100000UL
 
-struct uprog_entry { uint64 start, end; char name[1]; };
-
-extern char _uprog_table[];
 extern void printf(const char *, ...);
 
 struct cpu cpus[NCPU];
@@ -33,21 +33,14 @@ static int rr_idx = -1;
 static uint64 lottery_state;
 static uint8 proc_stacks[NPROC][PGSIZE] __attribute__((aligned(PGSIZE)));
 
+static int kexec(char *path, char **argv);
+
 static void
 memzero(void *ptr, uint64 n)
 {
   uint8 *p = ptr;
   while (n--)
     *p++ = 0;
-}
-
-static void
-memcopy(void *dst, const void *src, uint64 n)
-{
-  uint8 *d = dst;
-  const uint8 *s = src;
-  while (n--)
-    *d++ = *s++;
 }
 
 static int
@@ -81,18 +74,6 @@ set_name(struct proc *p, const char *name)
     else if (same_name(p->name, "sh"))
       p->tickets = 4;
   }
-}
-
-static struct uprog_entry *
-find_program(const char *name)
-{
-  struct uprog_entry *e = (void *)_uprog_table;
-  while (e->start || e->end) {
-    if (same_name(name, e->name))
-      return e;
-    e = (void *)((e->end + 7) & ~7UL);
-  }
-  return 0;
 }
 
 int
@@ -163,8 +144,12 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->cpu_ticks = 0;
   p->last_slice_ticks = 0;
+  /* 进程槽回收后，下一位使用者必须从全新的 COW 预算状态开始。 */
   p->cow_copies = 0;
   p->cow_budget_warned = 0;
+  for (int i = 0; i < NOFILE; i++)
+    p->ofile[i] = 0;
+  p->cwd = 0;
   p->state = UNUSED;
 }
 
@@ -193,6 +178,9 @@ found:
 
   // 分配一个全局唯一的 pid（内部用 pid_lock 保护 nextpid）
   p->pid = allocpid();
+  for (int i = 0; i < NOFILE; i++)
+    p->ofile[i] = 0;
+  p->cwd = 0;
 
   // 分配 trapframe 所在的一页：保存用户态寄存器、内核栈指针等，
   // trap 进入/返回时靠它保存/恢复现场
@@ -236,62 +224,13 @@ found:
   p->wait_ticks = 0;        // 在就绪队列里等待的 tick 数（用于优先级提升/老化）
   p->cpu_ticks = 0;         // 累计占用 CPU 的 tick 数
   p->last_slice_ticks = 0;  // 上一个时间片用了多少 tick（MLFQ 降级判断用）
-  p->cow_copies = 0;
-  p->cow_budget_warned = 0;
+  p->cow_copies = 0;        // LAB5：本进程真正复制的 COW 页数
+  p->cow_budget_warned = 0; // LAB5：尚未输出过预算告警
 
   // 注意：这里没有 release(&p->lock)！
   // 返回时仍持有锁，调用方（userinit / fork / exec 等）负责在
   // 设置完 state（如 RUNNABLE）后 release。
   return p;
-}
-
-static int
-load_program(pagetable_t pt, struct trapframe *tf,
-             struct uprog_entry *e, uint64 *size_out)
-{
-  if (!e || e->end < e->start || e->end - e->start > IMAGE_MAX)
-    return -1;
-  uint64 size = e->end - e->start;
-  uint64 rounded = PGROUNDUP(size);
-
-  for (uint64 va = 0; va < rounded; va += PGSIZE) {
-    uint64 pa = (uint64)kalloc();
-    if (!pa)
-      goto bad;
-    uint64 n = size - va;
-    if (n > PGSIZE)
-      n = PGSIZE;
-    memcopy((void *)pa, (void *)(e->start + va), n);
-    uint64 perm = PTE_U | PTE_R;
-    if (va == 0)
-      perm |= PTE_X;
-    if (va >= 2 * PGSIZE)
-      perm |= PTE_W;
-    if (vm_map(pt, va, PGSIZE, pa, perm) < 0) {
-      kfree((void *)pa);
-      goto bad;
-    }
-  }
-
-  uint64 stack_pa = (uint64)kalloc();
-  if (!stack_pa)
-    goto bad;
-  if (vm_map(pt, USER_STACK_PAGE, PGSIZE, stack_pa,
-             PTE_U | PTE_R | PTE_W) < 0) {
-    kfree((void *)stack_pa);
-    goto bad;
-  }
-
-  memzero(tf, sizeof(*tf));
-  tf->epc = 0;
-  tf->sp = USER_STACK_TOP;
-  *size_out = rounded;
-  return 0;
-
-bad:
-  vm_unmap(pt, 0, rounded / PGSIZE, 1);
-  vm_unmap(pt, USER_STACK_PAGE, 1, 1);
-  return -1;
 }
 
 void
@@ -329,19 +268,10 @@ userinit(void)
   if (!p)
     panic("userinit allocproc");
 
-  // 在程序表里查找名为 "sh" 的可执行程序
-  // （用户程序放在 fs/内存镜像里，用名字索引）
-  struct uprog_entry *e = find_program("sh");
-
-  // 把 "sh" 加载到该进程的页表，写入 trapframe 的入口/栈指针，
-  // 并通过 p->sz 返回程序占用的虚拟地址大小（即 break 位置）
-  // load_program 会把用户栈等安排好，返回 <0 表示加载失败
-  if (load_program(p->pagetable, p->trapframe, e, &p->sz) < 0)
-    panic("userinit load sh");
-
-  // 记录程序的初始大小：后续 sbrk() 只会在这个基址之上扩展。
-  // 也就是说 base 是"堆起点"，sz 会随 sbrk 增长
-  p->base = p->sz;
+  /* The first scheduled process loads /sh from fs.img in forkret(). */
+  p->sz = 0;
+  p->base = 0;
+  memzero(p->trapframe, sizeof(*p->trapframe));
 
   // 设置进程名字为 "sh"，方便 ps 等调试工具显示
   set_name(p, "sh");
@@ -356,9 +286,6 @@ userinit(void)
   // 让后续 trap 返回用户态时能直接用上（或者只是建立一个全局映射关系）
   vm_set_user_pagetable(p->pagetable);
 
-  // 把页表内容打印出来，方便确认 sh 被正确加载
-  dump_pagetable(p->pagetable);
-
   // allocproc() 返回时持有 p->lock，这里必须释放，
   // 否则该进程永远不会被调度，且任何想访问它的代码都会阻塞
   release(&p->lock);
@@ -372,9 +299,48 @@ userinit(void)
 void
 forkret(void)
 {
-  struct proc *p = myproc();   // 取当前 CPU 上正在跑的进程（即刚被 swtch 进来的那个）
-  release(&p->lock);           // 释放 allocproc/pick_next 一路持有到现在的进程锁
-  usertrapret();               // 构造 sret 现场，跳到用户态：trapframe 里已设好用户 PC/SP
+  static int first = 1;
+  struct proc *p = myproc();
+  release(&p->lock);
+
+  if (first) {
+    first = 0;
+    intr_on();
+#ifdef LAB6_SELFTEST
+    bio_selftest();
+#endif
+    fsinit(ROOTDEV);
+#ifdef LAB6_SELFTEST
+    log_selftest();
+#endif
+    p->cwd = namei("/");
+    if (!p->cwd)
+      panic("forkret cwd");
+
+    struct file *in = filealloc();
+    struct file *out = filealloc();
+    if (!in || !out)
+      panic("forkret stdio");
+    in->type = FD_DEVICE;
+    in->major = CONSOLE;
+    in->readable = 1;
+    in->writable = 0;
+    in->ip = 0;
+    out->type = FD_DEVICE;
+    out->major = CONSOLE;
+    out->readable = 0;
+    out->writable = 1;
+    out->ip = 0;
+    p->ofile[0] = in;
+    p->ofile[1] = out;
+    p->ofile[2] = filedup(out);
+
+    char *argv[] = { "sh", 0 };
+    if (kexec("/sh", argv) < 0)
+      panic("forkret exec /sh");
+    dump_pagetable(p->pagetable);
+  }
+  usertrapret();
 }
 
 static uint64
@@ -747,34 +713,70 @@ wakeup(void *chan)
 int
 proc_fork(void)
 {
+  // 获取当前（父）进程
   struct proc *p = myproc();
+
+  // 分配一个新的进程结构体（子进程），失败则返回 -1
   struct proc *np = allocproc();
   if (!np)
     return -1;
+
+  /*
+   * LAB5：np 已经拥有空页表框架；vm_copy 只复制用户态的叶子页映射，
+   * 让父子进程指向同一批物理页，并把原来的可写页改成只读的 COW 页。
+   * 此处不逐页复制数据，真正的复制推迟到写时发生。
+   */
   if (vm_copy(np->pagetable, p->pagetable, p->sz) < 0) {
+    /* vm_copy 失败时已经销毁了子进程页表，这里置零避免 freeproc 二次释放。 */
     np->pagetable = 0;
-    freeproc(np);
-    release(&np->lock);
+    freeproc(np);          // 释放子进程结构体
+    release(&np->lock);    // 释放子进程锁
     return -1;
   }
+
+  // 复制用户地址空间大小和基址（lab 相关字段）
   np->sz = p->sz;
   np->base = p->base;
-  *np->trapframe = *p->trapframe;
-  np->trapframe->a0 = 0;
+
+  /* 复制父进程的用户寄存器现场；子进程 fork 返回 0，父进程得到子 pid。 */
+  *np->trapframe = *p->trapframe;   // 整份拷贝 trapframe（寄存器等）
+  np->trapframe->a0 = 0;            // a0 为返回值寄存器，子进程返回 0
+
+  // 继承父进程的调度相关属性：彩票数、是否手动设置、优先级
   np->tickets = p->tickets;
   np->tickets_set = p->tickets_set;
   np->priority = p->priority;
+
+  // MLFQ 调度：子进程从最高优先级（level 0）开始
   np->mlfq_level = 0;
+  // 初始化子进程的 pass 值（步幅调度，取当前最小 pass 作起点）
   np->pass = minimum_pass_excluding(np);
+
+  // 复制进程名（逐字节拷贝，长度为 name 数组大小）
   for (int i = 0; i < (int)sizeof(np->name); i++)
     np->name[i] = p->name[i];
 
+  for (int i = 0; i < NOFILE; i++)
+    if (p->ofile[i])
+      np->ofile[i] = filedup(p->ofile[i]);
+  if (p->cwd)
+    np->cwd = idup(p->cwd);
+
+  // 保存子进程 pid，稍后作为 fork 的返回值交给父进程
   int pid = np->pid;
+
+  // 在 wait_lock 保护下设置父子关系，避免与 wait/exit 并发竞争
   acquire(&wait_lock);
   np->parent = p;
   release(&wait_lock);
+
+  // 将子进程状态设为可运行，等待调度器调度
   np->state = RUNNABLE;
+
+  // 释放子进程锁（allocproc 时加锁）
   release(&np->lock);
+
+  // 返回子进程 pid 给父进程
   return pid;
 }
 
@@ -819,6 +821,21 @@ proc_exit(int status)
   struct proc *p = myproc();
   if (p == initproc)
     panic("init exiting");
+
+  for (int fd = 0; fd < NOFILE; fd++) {
+    if (p->ofile[fd]) {
+      struct file *f = p->ofile[fd];
+      p->ofile[fd] = 0;
+      fileclose(f);
+    }
+  }
+  begin_op();
+  if (p->cwd) {
+    iput(p->cwd);
+    p->cwd = 0;
+  }
+  end_op();
+
   acquire(&wait_lock);
   for (struct proc *child = proc; child < &proc[NPROC]; child++) {
     if (child->parent == p) {
@@ -835,78 +852,158 @@ proc_exit(int status)
   panic("zombie exit");
 }
 
-int
-proc_exec(uint64 name_addr, uint64 argv_addr)
+
+static int
+elf_perm(uint flags)
 {
-  char name[64];
-  if (copyinstr(name, name_addr, sizeof(name)) < 0)
-    return -1;
-  struct uprog_entry *e = find_program(name);
-  if (!e)
+  int perm = PTE_U;
+  if (flags & ELF_PROG_FLAG_READ)
+    perm |= PTE_R;
+  if (flags & ELF_PROG_FLAG_WRITE)
+    perm |= PTE_W;
+  if (flags & ELF_PROG_FLAG_EXEC)
+    perm |= PTE_X;
+  return perm;
+}
+
+static int
+load_elf_segment(pagetable_t pt, struct inode *ip, struct proghdr *ph,
+                 uint64 *sizep)
+{
+  uint64 end = ph->vaddr + ph->memsz;
+  uint64 file_end = ph->off + ph->filesz;
+  int perm = elf_perm(ph->flags);
+
+  if (ph->memsz < ph->filesz || end < ph->vaddr ||
+      file_end < ph->off || (ph->vaddr % PGSIZE) != 0 ||
+      end > USER_STACK_PAGE - (uint64)LAB3_GUARD_PAGES * PGSIZE ||
+      !(perm & (PTE_R | PTE_W | PTE_X)))
     return -1;
 
-  char *arg_page = kalloc();
-  if (!arg_page)
-    return -1;
-
-  uint64 arg_offset[MAXARG];
-  uint64 used = 0;
-  int argc;
-  for (argc = 0; argc < MAXARG; argc++) {
-    uint64 slot = argv_addr + (uint64)argc * sizeof(uint64);
-    uint64 uarg;
-    if (slot < argv_addr || copyin(&uarg, slot, sizeof(uarg)) < 0)
-      goto bad_args;
-    if (uarg == 0)
-      break;
-    if (used >= PGSIZE ||
-        copyinstr(arg_page + used, uarg, PGSIZE - used) < 0)
-      goto bad_args;
-    arg_offset[argc] = used;
-    while (used < PGSIZE && arg_page[used] != '\0')
-      used++;
-    if (used == PGSIZE)
-      goto bad_args;
-    used++;
+  for (uint64 va = ph->vaddr; va < PGROUNDUP(end); va += PGSIZE) {
+    pte_t *pte = walk(pt, va, 0);
+    if (!pte || !(*pte & PTE_V)) {
+      uint64 pa = (uint64)kalloc();
+      if (!pa)
+        return -1;
+      if (vm_map(pt, va, PGSIZE, pa, perm) < 0) {
+        kfree((void *)pa);
+        return -1;
+      }
+    } else {
+      uint64 pa = PTE2PA(*pte);
+      uint64 merged = PTE_FLAGS(*pte) | perm | PTE_A;
+      if (merged & PTE_W)
+        merged |= PTE_D;
+      *pte = PA2PTE(pa) | merged | PTE_V;
+    }
+    if (va + PGSIZE > *sizep)
+      *sizep = va + PGSIZE;
   }
-  if (argc == MAXARG)
-    goto bad_args;
 
+  uint64 copied = 0;
+  while (copied < ph->filesz) {
+    uint64 va = ph->vaddr + copied;
+    pte_t *pte = walk(pt, va, 0);
+    if (!pte || !(*pte & PTE_V))
+      return -1;
+    uint64 offset = va & (PGSIZE - 1);
+    uint64 n = PGSIZE - offset;
+    if (n > ph->filesz - copied)
+      n = ph->filesz - copied;
+    if (readi(ip, 0, PTE2PA(*pte) + offset,
+              (uint)(ph->off + copied), (uint)n) != (int)n)
+      return -1;
+    copied += n;
+  }
+  return 0;
+}
+
+static int
+kexec(char *path, char **argv)
+{
   struct proc *p = myproc();
-  pagetable_t newpt = vm_new_user(p->trapframe);
-  if (!newpt)
-    goto bad_args;
+  struct inode *ip = 0;
+  struct elfhdr elf;
+  struct proghdr ph;
+  pagetable_t newpt = 0;
   struct trapframe newtf;
   uint64 newsz = 0;
-  if (load_program(newpt, &newtf, e, &newsz) < 0) {
-    vm_free_user(newpt, newsz);
-    goto bad_args;
+  uint64 ustack[MAXARG + 1];
+  int argc = 0;
+  int inode_locked = 0;
+  int in_op = 0;
+
+  begin_op();
+  in_op = 1;
+  if ((ip = namei(path)) == 0)
+    goto bad;
+  ilock(ip);
+  inode_locked = 1;
+  if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
+      elf.magic != ELF_MAGIC || elf.phnum > 64 ||
+      elf.phoff + (uint64)elf.phnum * sizeof(ph) < elf.phoff)
+    goto bad;
+
+  newpt = vm_new_user(p->trapframe);
+  if (!newpt)
+    goto bad;
+  memzero(&newtf, sizeof(newtf));
+
+  for (int i = 0; i < elf.phnum; i++) {
+    uint64 off = elf.phoff + (uint64)i * sizeof(ph);
+    if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
+      goto bad;
+    if (ph.type != ELF_PROG_LOAD)
+      continue;
+    if (load_elf_segment(newpt, ip, &ph, &newsz) < 0)
+      goto bad;
+  }
+
+  pte_t *entry = walk(newpt, elf.entry, 0);
+  if (!entry || !(*entry & PTE_V) || !(*entry & PTE_U) ||
+      !(*entry & PTE_X))
+    goto bad;
+
+  iunlockput(ip);
+  ip = 0;
+  inode_locked = 0;
+  end_op();
+  in_op = 0;
+
+  uint64 stack_pa = (uint64)kalloc();
+  if (!stack_pa || vm_map(newpt, USER_STACK_PAGE, PGSIZE, stack_pa,
+                          PTE_U | PTE_R | PTE_W) < 0) {
+    if (stack_pa)
+      kfree((void *)stack_pa);
+    goto bad;
   }
 
   uint64 sp = USER_STACK_TOP;
-  uint64 ustack[MAXARG + 1];
-  for (int i = 0; i < argc; i++) {
-    char *arg = arg_page + arg_offset[i];
-    uint64 len = 1;
-    while (arg[len - 1] != '\0')
-      len++;
+  for (argc = 0; argv[argc]; argc++) {
+    if (argc >= MAXARG)
+      goto bad;
+    uint64 len = strlen(argv[argc]) + 1;
     if (len > sp - USER_STACK_PAGE)
-      goto bad_newpt;
+      goto bad;
     sp = (sp - len) & ~0xfUL;
-    if (sp < USER_STACK_PAGE || copyout_pt(newpt, sp, arg, len) < 0)
-      goto bad_newpt;
-    ustack[i] = sp;
+    if (sp < USER_STACK_PAGE ||
+        copyout_pt(newpt, sp, argv[argc], len) < 0)
+      goto bad;
+    ustack[argc] = sp;
   }
   ustack[argc] = 0;
-
   uint64 argv_size = (uint64)(argc + 1) * sizeof(uint64);
   if (argv_size > sp - USER_STACK_PAGE)
-    goto bad_newpt;
+    goto bad;
   sp = (sp - argv_size) & ~0xfUL;
   if (sp < USER_STACK_PAGE ||
       copyout_pt(newpt, sp, ustack, argv_size) < 0)
-    goto bad_newpt;
+    goto bad;
+
+  newtf.epc = elf.entry;
   newtf.sp = sp;
+  newtf.a0 = argc;
   newtf.a1 = sp;
 
   pagetable_t oldpt = p->pagetable;
@@ -915,15 +1012,62 @@ proc_exec(uint64 name_addr, uint64 argv_addr)
   p->sz = newsz;
   p->base = newsz;
   *p->trapframe = newtf;
-  set_name(p, name);
+  set_name(p, path);
   vm_set_user_pagetable(newpt);
   vm_free_user(oldpt, oldsz);
-  kfree(arg_page);
   return argc;
 
-bad_newpt:
-  vm_free_user(newpt, newsz);
-bad_args:
+bad:
+  if (ip) {
+    if (inode_locked)
+      iunlockput(ip);
+    else
+      iput(ip);
+  }
+  if (in_op)
+    end_op();
+  if (newpt)
+    vm_free_user(newpt, newsz);
+  return -1;
+}
+
+int
+proc_exec(uint64 name_addr, uint64 argv_addr)
+{
+  char path[MAXPATH];
+  char *arg_page = 0;
+  char *argv[MAXARG + 1];
+  uint64 used = 0;
+  int argc;
+
+  if (copyinstr(path, name_addr, sizeof(path)) < 0)
+    return -1;
+  arg_page = kalloc();
+  if (!arg_page)
+    return -1;
+
+  for (argc = 0; argc < MAXARG; argc++) {
+    uint64 slot = argv_addr + (uint64)argc * sizeof(uint64);
+    uint64 uarg;
+    if (slot < argv_addr || copyin(&uarg, slot, sizeof(uarg)) < 0)
+      goto bad_args2;
+    if (uarg == 0)
+      break;
+    if (used >= PGSIZE ||
+        copyinstr(arg_page + used, uarg, PGSIZE - used) < 0)
+      goto bad_args2;
+    argv[argc] = arg_page + used;
+    used += strlen(argv[argc]) + 1;
+  }
+  if (argc == MAXARG)
+    goto bad_args2;
+  argv[argc] = 0;
+
+  int result = kexec(path, argv);
+  kfree(arg_page);
+  return result;
+
+bad_args2:
   kfree(arg_page);
   return -1;
 }

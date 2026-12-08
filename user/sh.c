@@ -11,12 +11,13 @@
 static int parse_args(char *s, char *argv[], int max) {
   int argc = 0;
   while (*s != '\0' && argc < max - 1) {
-    while (*s == ' ' || *s == '\t')
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
       *s++ = '\0';
     if (*s == '\0')
       break;
     argv[argc++] = s;
-    while (*s != '\0' && *s != ' ' && *s != '\t')
+    while (*s != '\0' && *s != ' ' && *s != '\t' &&
+           *s != '\n' && *s != '\r')
       s++;
   }
   argv[argc] = 0;

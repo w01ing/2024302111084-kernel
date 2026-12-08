@@ -21,6 +21,7 @@
 #include "console.h"
 #include "proc.h"
 #include "spinlock.h"
+#include "defs.h"
 
 /* UART 发送保持寄存器 THR 的寄存器偏移。 */
 #define UART_THR 0
@@ -191,7 +192,8 @@ plic_init(void)
       (volatile uint32 *)PLIC_SPRIORITY(0);
 
   *priority = 1;
-  *enable |= (1U << UART0_IRQ);
+  *(volatile uint32 *)(PLIC_PRIORITY + VIRTIO0_IRQ * 4) = 1;
+  *enable |= (1U << UART0_IRQ) | (1U << VIRTIO0_IRQ);
   *threshold = 0;
 }
 
@@ -288,6 +290,12 @@ devintr(void)
 
   if (irq == UART0_IRQ) {
     uart_intr();
+    *claim = irq;
+    return 1;
+  }
+
+  if (irq == VIRTIO0_IRQ) {
+    virtio_disk_intr();
     *claim = irq;
     return 1;
   }
