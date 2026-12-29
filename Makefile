@@ -5,6 +5,7 @@ OBJCOPY ?= riscv64-unknown-elf-objcopy
 CFLAGS = -Wall -Werror -O -std=gnu99 -mcmodel=medany -ffreestanding \
          -nostdlib -fno-common -ggdb -march=rv64gc -fno-stack-protector -fno-pie
 ifeq ($(LAB6_SELFTEST),1)
+# Lab 6 可选内核自测只在显式传入变量时编译，普通验收镜像不受影响。
 CFLAGS += -DLAB6_SELFTEST
 endif
 QEMU = qemu-system-riscv64
@@ -17,7 +18,9 @@ UPROGS = sh hi spin badaccess memcap guardtest crosscopy
 UPROGS += bench lottery_test stride_test
 UPROGS += alt lottery_observe lottery_reticket lottery_dynamic
 UPROGS += zerocopy cowpair echo cowtest
+# Lab 6 文件系统与崩溃恢复测试程序，最终作为独立 ELF 写入 fs.img。
 UPROGS += fsstress cat crashtest fstest
+# 三个调度观测程序只用于内嵌模式，排除后其余用户 ELF 均进入磁盘根目录。
 FSPROGS = $(filter-out lottery_observe lottery_reticket lottery_dynamic,$(UPROGS))
 
 # LAB2-STAGE4：用户程序使用与内核一致的 freestanding RISC-V 选项，
@@ -31,9 +34,7 @@ UFLAGS = -Wall -Werror -O -std=gnu99 -mcmodel=medany -ffreestanding \
 # 包含汇编部分，必须一起链接进内核镜像。
 # LAB2-STAGE2：
 # syscall.o 负责按照 ABI 解析系统调用参数并进行分发。
-# LAB2-STAGE4：
-# exec.o 负责加载内嵌的平铺用户程序，并提供最小 fork/wait/exec 运行时；
-# userimg.o 包含自动生成的用户程序表。
+# LAB6：exec.o 负责进程管理，并从 fs.img 读取 ELF、旁路构造新地址空间。
 # LAB3：vm.o 提供页表/物理页管理；kernel/trampoline.o 提供用户 trap
 # 的汇编跳板，替换 Lab2 中仅用于固定地址空间的赠送 trampoline 对象。
 OBJS = kernel/entry.o kernel/start.o kernel/console.o kernel/printf.o \
@@ -86,12 +87,14 @@ kernel/userimg.S: Makefile $(addprefix user-flat/,$(UPROGS:=.bin))
 
 HOSTCC ?= cc
 
+# 把宿主机生成的 fs.img 作为 VirtIO 块设备挂入 QEMU。
 QEMUOPTS_FS = -global virtio-mmio.force-legacy=false \
               -drive file=fs.img,if=none,format=raw,id=x0 \
               -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 .PRECIOUS: user-flat/%.bin user-flat/%.elf
 
+# mkfs 需要的是剥离调试信息后的 ELF，而不是早期实验使用的平铺 bin。
 user/_%: user-flat/%.bin
 	$(OBJCOPY) -S user-flat/$*.elf $@
 
@@ -99,6 +102,7 @@ mkfs/mkfs: mkfs/mkfs.c kernel/fs.h kernel/param.h kernel/types.h kernel/stat.h k
 	mkdir -p mkfs
 	$(HOSTCC) -Wall -Werror -I. -o $@ mkfs/mkfs.c
 
+# 将用户程序写入磁盘根目录，并按个性化日志容量生成超级块布局。
 fs.img: mkfs/mkfs $(patsubst %,user/_%,$(FSPROGS))
 	./mkfs/mkfs fs.img $(patsubst %,user/_%,$(FSPROGS))
 

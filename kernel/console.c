@@ -1,9 +1,3 @@
-/*
- * 基于轮询的 16550 兼容 UART 输出。
- *
- * uartputc_sync() 只负责向硬件发送一个原始字节；
- * 学号对应的个性化协议由上层 putchar() 负责。
- */
 
 /* 基础整数类型。 */
 #include "types.h"
@@ -117,14 +111,6 @@ uart_echo_raw(char c)
   }
 }
 
-/*
- * LAB2-STAGE3：
- * 向串口发送不经过 Lab1 个性化协议的原始字符串。
- *
- * inject_uart.py 的启动探针硬编码等待 "$ "。如果使用 printf() 输出，
- * 当前 Lab1 协议会把它变成 "$ . ."，脚本就无法识别。因此阶段三
- * 自测提示必须走这条原始输出路径。
- */
 void
 console_puts_raw(const char *s)
 {
@@ -132,12 +118,6 @@ console_puts_raw(const char *s)
     uart_echo_raw(*s++);
 }
 
-/*
- * LAB2-STAGE4：把用户 write(fd, buf, n) 的 n 个字节原样送到 UART。
- *
- * Lab1 的 putchar() 会根据课程协议附加句点；Shell 的命令行和用户
- * 程序输出必须保持普通终端语义，所以阶段四单独走这条原始路径。
- */
 int
 console_write_raw(const char *s, int count)
 {
@@ -151,12 +131,6 @@ console_write_raw(const char *s, int count)
   return count;
 }
 
-/*
- * LAB2-STAGE3：初始化 16550 UART 的接收路径。
- *
- * 先关闭 UART 中断，再设置 8N1、波特率分频器和 FIFO，最后只打开
- * 接收数据就绪中断。PLIC 的线路使能在 plic_init() 中完成。
- */
 void
 uart_init(void)
 {
@@ -172,14 +146,6 @@ uart_init(void)
   *uart_reg(UART_IER) = UART_IER_RX_ENABLE;
 }
 
-/*
- * LAB2-STAGE3：打开 hart 0 的 PLIC 外部中断通路。
- *
- * UART0 的硬件 IRQ 号是 10。PLIC 需要同时满足三层条件：
- *   1. IRQ 优先级非零；
- *   2. 当前 hart 的 S 态 enable 位打开；
- *   3. 当前 hart 的 threshold 低于该 IRQ 优先级。
- */
 void
 plic_init(void)
 {
@@ -192,20 +158,12 @@ plic_init(void)
       (volatile uint32 *)PLIC_SPRIORITY(0);
 
   *priority = 1;
+  /* 磁盘完成中断与 UART 使用同一 hart 的 S 态外部中断通路。 */
   *(volatile uint32 *)(PLIC_PRIORITY + VIRTIO0_IRQ * 4) = 1;
   *enable |= (1U << UART0_IRQ) | (1U << VIRTIO0_IRQ);
   *threshold = 0;
 }
 
-/*
- * LAB2-STAGE3：把一个字符提交给输入缓冲区。
- *
- * LAB2_BUF_SEMANTICS=0 是行缓冲：字符先进入 [w,e)，遇到 '\n'
- * 才把 w 推到 e，read() 才能看见这一整行。
- *
- * 缓冲满时直接丢弃后续字符，这是增量包允许的文档化行为。遇到
- * 换行时，即使换行本身放不下，也提交已经收下的前缀。
- */
 static void
 console_input_char(char c)
 {
@@ -256,12 +214,6 @@ console_input_char(char c)
 #endif
 }
 
-/*
- * LAB2-STAGE3：UART 接收中断服务程序。
- *
- * IIR bit0 为 0 表示仍有待处理中断；循环读取 RHR，直到 UART
- * 接收 FIFO 清空。每次读 RHR 都会推进硬件接收队列。
- */
 static void
 uart_intr(void)
 {
@@ -276,12 +228,6 @@ uart_intr(void)
   release(&console_lock);
 }
 
-/*
- * LAB2-STAGE3：统一的外部设备中断入口。
- *
- * PLIC claim 返回设备 IRQ 号；目前只有 UART0 IRQ=10。处理完成后
- * 必须把相同 IRQ 写回 claim/complete 寄存器。
- */
 int
 devintr(void)
 {
@@ -295,6 +241,7 @@ devintr(void)
   }
 
   if (irq == VIRTIO0_IRQ) {
+    // 中断处理器只登记完成并唤醒等待进程，实际磁盘调用链随后继续。
     virtio_disk_intr();
     *claim = irq;
     return 1;

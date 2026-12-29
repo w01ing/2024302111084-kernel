@@ -6,6 +6,7 @@
 #include "vm.h"
 #include "defs.h"
 
+/* Lab 6 文件系统系统调用在 sysfile.c 实现，这里只声明并统一分发。 */
 uint64 sys_dup(void);
 uint64 sys_read(void);
 uint64 sys_write(void);
@@ -22,6 +23,7 @@ uint64 sys_crash_at(void);
 static struct trapframe *
 current_tf(void)
 {
+  // 参数帮助函数统一从当前进程 trapframe 读取 RISC-V a0..a5。
   struct proc *p = myproc();
   return p ? p->trapframe : 0;
 }
@@ -52,6 +54,7 @@ argint(int n)
 int
 argstr(int n, char *buf, int max)
 {
+  // 用户字符串必须经 copyinstr 逐页验证并保证在 max 内遇到 NUL。
   if (max <= 0)
     return -1;
   return copyinstr(buf, argaddr(n), max);
@@ -89,6 +92,7 @@ sys_pmc(void)
 long
 syscall_dispatch(struct trapframe *tf)
 {
+  // a7 保存系统调用号，返回值由 usertrap 写回 trapframe->a0。
   switch (tf->a7) {
   case SYS_fork: return proc_fork();
   case SYS_exit: proc_exit(argint(0));

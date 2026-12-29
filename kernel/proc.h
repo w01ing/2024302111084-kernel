@@ -45,7 +45,9 @@ struct proc {
   struct trapframe *trapframe;
   struct context context;
   char name[16];
+  /* Lab 6：每进程文件描述符表；各项指向全局 struct file。 */
   struct file *ofile[NOFILE];
+  /* Lab 6：当前工作目录持有一个内存 inode 引用。 */
   struct inode *cwd;
 
   int cpu_ticks;

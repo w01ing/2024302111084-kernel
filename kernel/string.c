@@ -1,5 +1,8 @@
 #include "types.h"
 
+/* Lab 6 文件系统、ELF 加载器和 VirtIO 驱动共用的最小内核字符串例程。 */
+
+// 用字节值 c 填充连续 n 字节。
 void *
 memset(void *dst, int c, uint n)
 {
@@ -9,6 +12,7 @@ memset(void *dst, int c, uint n)
   return dst;
 }
 
+// 支持源、目标区间重叠的内存复制；重叠且目标靠后时必须反向复制。
 void *
 memmove(void *dst, const void *src, uint n)
 {
@@ -26,6 +30,7 @@ memmove(void *dst, const void *src, uint n)
   return dst;
 }
 
+// 按无符号字节比较两个定长内存区，首次不同时返回差值。
 int
 memcmp(const void *a, const void *b, uint n)
 {
@@ -39,6 +44,7 @@ memcmp(const void *a, const void *b, uint n)
   return 0;
 }
 
+// 最多比较 n 字节，并在任一字符串 NUL 结尾处停止。
 int
 strncmp(const char *p, const char *q, uint n)
 {
@@ -50,6 +56,7 @@ strncmp(const char *p, const char *q, uint n)
   return n == 0 ? 0 : (uchar)*p - (uchar)*q;
 }
 
+// 最多复制 n 字节；源串提前结束时用 NUL 填满剩余目标区间。
 char *
 strncpy(char *dst, const char *src, int n)
 {
@@ -61,6 +68,7 @@ strncpy(char *dst, const char *src, int n)
   return start;
 }
 
+// 返回不包含末尾 NUL 的字符串长度。
 uint
 strlen(const char *s)
 {

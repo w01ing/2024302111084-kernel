@@ -1,4 +1,4 @@
-// System call numbers
+// 用户态桩与内核分发表共同遵守的系统调用号。
 #define SYS_fork        1
 #define SYS_exit        2
 #define SYS_wait        3
@@ -25,7 +25,7 @@
 #define SYS_time_rdtime 24
 #define SYS_setickets  25
 #define SYS_pmc        26
-#define SYS_crash_at   27
+#define SYS_crash_at   27 // Lab 6：受控断电阶段 0..5
 
 #ifndef __ASSEMBLER__
 struct trapframe;

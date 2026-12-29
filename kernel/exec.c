@@ -128,6 +128,7 @@ minimum_pass_excluding(struct proc *skip)
 static void
 freeproc(struct proc *p)
 {
+  // 只有 wait 回收或分配失败时调用；文件和 cwd 应已由 exit/回滚路径释放。
   if (p->pagetable)
     vm_free_user(p->pagetable, p->sz);
   if (p->trapframe)
@@ -147,6 +148,7 @@ freeproc(struct proc *p)
   /* 进程槽回收后，下一位使用者必须从全新的 COW 预算状态开始。 */
   p->cow_copies = 0;
   p->cow_budget_warned = 0;
+  // 清空 Lab 6 文件系统资源槽，防止复用 PCB 时继承陈旧指针。
   for (int i = 0; i < NOFILE; i++)
     p->ofile[i] = 0;
   p->cwd = 0;
@@ -268,7 +270,7 @@ userinit(void)
   if (!p)
     panic("userinit allocproc");
 
-  /* The first scheduled process loads /sh from fs.img in forkret(). */
+  /* 首个进程在 forkret 中完成文件系统恢复，并从 fs.img 加载 /sh。 */
   p->sz = 0;
   p->base = 0;
   memzero(p->trapframe, sizeof(*p->trapframe));
@@ -299,47 +301,76 @@ userinit(void)
 void
 forkret(void)
 {
+  // first 是函数内静态变量，所有进程共享同一份。
+  // 只有"第一个被调度到的进程"第一次进 forkret 时 first == 1；
+  // 之后任何进程（包括这个进程再次被调度）进来时 first 都已是 0，直接跳过初始化。
+  // 这保证 fsinit 等全局初始化在系统生命周期内只执行一次。
   static int first = 1;
+
+  // 取得当前进程，并释放调度器在 swtch 前持有的 p->lock。
+  // 不释放的话，后续任何需要这把锁的操作（比如 sleep/wakeup、等待磁盘中断）都会死锁。
   struct proc *p = myproc();
   release(&p->lock);
 
   if (first) {
     first = 0;
     intr_on();
+
 #ifdef LAB6_SELFTEST
     bio_selftest();
 #endif
     fsinit(ROOTDEV);
+
 #ifdef LAB6_SELFTEST
     log_selftest();
 #endif
+
+    // 为初始进程建立根工作目录 "/"。
+    // namei 会遍历根目录的目录项，同样依赖已初始化的文件系统。
     p->cwd = namei("/");
     if (!p->cwd)
       panic("forkret cwd");
 
+    // 为初始进程建立 0/1/2 三个控制台文件描述符（stdin / stdout / stderr）。
+    // 这里手工构造 struct file，而不走 sys_open：
+    // 因为此时还没有用户态、没有系统调用路径，只能在内核里直接填。
     struct file *in = filealloc();
     struct file *out = filealloc();
     if (!in || !out)
       panic("forkret stdio");
-    in->type = FD_DEVICE;
-    in->major = CONSOLE;
-    in->readable = 1;
-    in->writable = 0;
-    in->ip = 0;
+
+    // fd 0：只读控制台。
+    in->type = FD_DEVICE;   // 设备文件
+    in->major = CONSOLE;    // 主设备号 = 控制台
+    in->readable = 1;       // 可读
+    in->writable = 0;       // 不可写
+    in->ip = 0;             // 设备文件没有 inode
+
+    // fd 1：只写控制台。
     out->type = FD_DEVICE;
     out->major = CONSOLE;
     out->readable = 0;
     out->writable = 1;
     out->ip = 0;
+
+    // 挂到进程的打开文件表上。
     p->ofile[0] = in;
     p->ofile[1] = out;
+    // fd 2（stderr）与 fd 1 指向同一个 file，用 filedup 增加引用计数。
     p->ofile[2] = filedup(out);
 
+    // 文件系统与标准输入输出就绪后，按普通 ELF exec 路径启动 /sh。
+    // kexec 是内核态直接 exec 的版本，不经过系统调用入口。
+    // argv 以 NULL 结尾，kexec 内部会把它拷进新用户栈。
     char *argv[] = { "sh", 0 };
     if (kexec("/sh", argv) < 0)
       panic("forkret exec /sh");
+
+    // 调试用：打印新进程的页表内容。
+    // 正常发行版不会打印这个，Lab6 里保留下来方便观察 exec 后的地址空间。
     dump_pagetable(p->pagetable);
   }
+
   usertrapret();
 }
 
@@ -386,9 +417,6 @@ pick_mlfq(void)
   return 0;
 }
 
-// 按彩票调度策略挑选下一个可运行进程。
-// 核心思想：每个 RUNNABLE 且 tickets>0 的进程按票数占比例被选中。
-// 返回时持有该进程的 p->lock（scheduler 负责后续 release）；无可选进程时退化为轮转。
 static struct proc *
 pick_lottery(void)
 {
@@ -405,8 +433,6 @@ pick_lottery(void)
     release(&proc[i].lock);
   }
 
-  // 没有任何进程持有有效彩票：彩票调度无从谈起，
-  // 退化到轮转调度，保证系统不会因此卡住
   if (total == 0)
     return pick_rr();
 
@@ -424,11 +450,6 @@ pick_lottery(void)
     acquire(&p->lock);
 
     if (p->state == RUNNABLE && p->tickets > 0) {
-      // 把每个进程看作长度为 tickets 的区间：
-      //   进程 A 占 [0, tA)
-      //   进程 B 占 [tA, tA+tB)
-      //   ...
-      // winner 落在谁的区间里就选谁。
       if (winner < (uint64)p->tickets) {
         rr_idx = i;              // 记住本次选中的位置，作为下次轮转起点
         return p;                // 返回时仍持有 p->lock，符合调度器约定
@@ -439,9 +460,6 @@ pick_lottery(void)
     release(&p->lock);
   }
 
-  // 理论上走不到这里：total 已经保证至少有一个有票进程。
-  // 但两次遍历之间进程状态可能变化（被唤醒/睡眠/退出），
-  // 导致第二遍没匹配上；兜底退化为轮转，保证一定能返回一个进程或 0。
   return pick_rr();
 }
 static struct proc *
@@ -514,8 +532,6 @@ pick_next(void)
   return pick_priority();
 }
 
-// 每个 CPU 核的调度器主循环，永不返回。
-// 职责：不断从就绪进程里挑一个，切到它运行；它让出或被抢占后回到这里，继续挑。
 void
 scheduler(void)
 {
@@ -524,15 +540,9 @@ scheduler(void)
 
   for (;;) {
     // ---- 开中断 ----
-    // 调度器本身要允许中断：如果关着中断，定时器中断进不来，
-    // 就没有"抢占"和"从 wfi 唤醒"，整个系统会卡死。
-    // 注意：下面 swtch() 之后会进入进程，进程里可能再关中断；回到这里时重新打开。
     intr_on();
 
     // ---- 按调度策略挑下一个可运行进程 ----
-    // pick_next 内部会实现彩票/stride/MLFQ 等策略，返回时：
-    //   - 成功：p->state 已被置为 RUNNABLE（或即将置 RUNNING），且持有 p->lock
-    //   - 失败：返回 0（没有可运行进程）
     struct proc *p = pick_next();
     if (!p) {
       // 没有可运行进程：执行 wfi（wait for interrupt）让 CPU 休眠省电，
@@ -550,35 +560,17 @@ scheduler(void)
     // 把这个进程的用户页表设为本核的活动页表。
     vm_set_user_pagetable(p->pagetable);
 
-    // ---- 上下文切换：从调度器的 context 切到进程的内核 context ----
-    // swtch 只保存/恢复 callee-saved 寄存器，不碰页表、不碰 trapframe。
-    // 第一次切进新进程时，会从 p->context.ra（= forkret）开始执行；
-    // 之后每次进程让出（sleep/yield/exit）都会从它上次 swtch 的地方恢复。
-    // 关键：swtch 返回时，说明"某个进程让出了 CPU，回到了调度器"。
     swtch(&c->context, &p->context);
 
     // ---- 从进程切回调度器之后 ----
-    // 此时可能是一个进程调用了 sched()/yield()/sleep()/exit() 主动让出，
-    // 也可能是它被抢占后（trap 里调用 yield）间接回到这里。
     c->proc = 0;                 // 当前核不再有运行中的进程
     vm_set_user_pagetable(0);    // 清除活动用户页表（回到内核页表或"无用户页表"状态）
 
     // 释放刚才那个进程的锁。
-    // pick_next 返回时持有 p->lock，swtch 期间一直持有（防止别人改它的状态），
-    // 现在它已经让出 CPU，可以安全释放，让其他 CPU 或中断处理能操作它。
     release(&p->lock);
   }
 }
 
-// 从当前进程切回调度器：保存进程的内核现场到 p->context，
-// 恢复调度器的现场，从 scheduler() 里上次 swtch 的下一句继续。
-//
-// 调用约定（下面 4 个 panic 就是在检查这些）：
-//   1. 必须持有 p->lock
-//   2. 当前核的 noff 必须为 1（只有 p->lock 这一层，没嵌套别的锁）
-//   3. p->state 必须已改为 RUNNING 以外的值（RUNNABLE/SLEEPING/ZOMBIE）
-//   4. 中断必须已关（不能是可中断状态）
-// 满足这些后调用 swtch 切到调度器；被再次调度回来时从 swtch 下一行继续。
 void
 sched(void)
 {
@@ -612,10 +604,6 @@ sched(void)
     panic("sched interruptible");
 
   // ---- 保存/恢复中断使能状态，然后切换 ----
-  // intena 记录"切进调度器之前，中断本来是开的还是关的"。
-  // 因为调度器内部要 intr_on()，会改变中断状态；
-  // 等本进程再次被调度、从 swtch 返回时，需要用 intena 恢复成原来的状态，
-  // 保证"从进程视角看，中断状态前后一致"。
   int intena = c->intena;
 
   // 核心：保存当前进程内核现场到 p->context，
@@ -624,8 +612,6 @@ sched(void)
   swtch(&p->context, &c->context);
 
   // ---- 再次被调度、切回来之后才执行到这里 ----
-  // 恢复中断使能状态：切出去前如果中断是开的，这里就打开；
-  // 如果是关的，保持关。保证 sched 返回后，调用方看到的中断状态与调用前一致。
   c->intena = intena;
 }
 
@@ -639,11 +625,6 @@ yield(void)
   release(&p->lock);
 }
 
-// 让当前进程在通道 chan 上睡眠，直到被 wakeup(chan) 唤醒。
-// 调用约定：
-//   - 调用者必须持有 lk（通常是保护"睡眠条件"的那把锁）；
-//   - sleep 内部会先拿 p->lock、再放 lk，然后进入睡眠；
-//   - 返回时重新持有 lk，且调用者醒来后要重新检查条件（可能被虚假唤醒/条件已变）。
 void
 sleep(void *chan, struct spinlock *lk)
 {
@@ -654,11 +635,6 @@ sleep(void *chan, struct spinlock *lk)
     panic("sleep");
 
   // ---- 关键顺序：先 acquire(p->lock)，再 release(lk) ----
-  // 这两步的顺序不能反！原因见下面"lost wakeup"分析：
-  //   - 拿 p->lock 是为了让"设置 SLEEPING"和"sched() 让出 CPU"之间
-  //     不被其他核的 wakeup 抢先（wakeup 改 state 也要拿 p->lock）；
-  //   - 放 lk 是因为一旦进入 SLEEPING、即将让出 CPU，
-  //     就不该再占着保护条件的那把锁，否则别人无法改变条件、无法 wakeup。
   acquire(&p->lock);
   release(lk);
 
@@ -676,9 +652,6 @@ sleep(void *chan, struct spinlock *lk)
     p->tickets++;
 
   // ---- 让出 CPU ----
-  // sched() 内部会：检查持有 p->lock、检查 state != RUNNING、
-  // 调用 swtch 切回调度器。等本进程被唤醒、再次被调度时，
-  // 从 sched() 的下一行继续执行（此时仍持有 p->lock）。
   sched();
 
   // ---- 被唤醒后从这里继续 ----
@@ -758,8 +731,10 @@ proc_fork(void)
 
   for (int i = 0; i < NOFILE; i++)
     if (p->ofile[i])
+      // fork 后父子共享 struct file，因而共享其当前文件偏移。
       np->ofile[i] = filedup(p->ofile[i]);
   if (p->cwd)
+    // cwd 仅增加内存 inode 引用，不增加目录硬链接数。
     np->cwd = idup(p->cwd);
 
   // 保存子进程 pid，稍后作为 fork 的返回值交给父进程
@@ -822,6 +797,7 @@ proc_exit(int status)
   if (p == initproc)
     panic("init exiting");
 
+  // 先逐一关闭 fd；最后引用的 fileclose 可能触发 inode 延迟回收事务。
   for (int fd = 0; fd < NOFILE; fd++) {
     if (p->ofile[fd]) {
       struct file *f = p->ofile[fd];
@@ -829,6 +805,7 @@ proc_exit(int status)
       fileclose(f);
     }
   }
+  // cwd 也是一个 inode 引用，必须在 WAL 事务内交给 iput 释放。
   begin_op();
   if (p->cwd) {
     iput(p->cwd);
@@ -856,6 +833,7 @@ proc_exit(int status)
 static int
 elf_perm(uint flags)
 {
+  // ELF 段权限逐位转换为用户叶子 PTE 权限，保留代码/数据隔离。
   int perm = PTE_U;
   if (flags & ELF_PROG_FLAG_READ)
     perm |= PTE_R;
@@ -874,12 +852,14 @@ load_elf_segment(pagetable_t pt, struct inode *ip, struct proghdr *ph,
   uint64 file_end = ph->off + ph->filesz;
   int perm = elf_perm(ph->flags);
 
+  // 校验长度、加法回绕、页对齐、用户上界以及至少一种访问权限。
   if (ph->memsz < ph->filesz || end < ph->vaddr ||
       file_end < ph->off || (ph->vaddr % PGSIZE) != 0 ||
       end > USER_STACK_PAGE - (uint64)LAB3_GUARD_PAGES * PGSIZE ||
       !(perm & (PTE_R | PTE_W | PTE_X)))
     return -1;
 
+  // 先为 memsz 覆盖范围建立清零页；filesz 之外天然成为 .bss。
   for (uint64 va = ph->vaddr; va < PGROUNDUP(end); va += PGSIZE) {
     pte_t *pte = walk(pt, va, 0);
     if (!pte || !(*pte & PTE_V)) {
@@ -891,6 +871,7 @@ load_elf_segment(pagetable_t pt, struct inode *ip, struct proghdr *ph,
         return -1;
       }
     } else {
+      // 两个 ELF 段可能共享边界页，此时合并权限而不重复分配物理页。
       uint64 pa = PTE2PA(*pte);
       uint64 merged = PTE_FLAGS(*pte) | perm | PTE_A;
       if (merged & PTE_W)
@@ -901,6 +882,7 @@ load_elf_segment(pagetable_t pt, struct inode *ip, struct proghdr *ph,
       *sizep = va + PGSIZE;
   }
 
+  // 再从 inode 分块读入文件有效内容，跨页时重新查询目标 PTE。
   uint64 copied = 0;
   while (copied < ph->filesz) {
     uint64 va = ph->vaddr + copied;
@@ -923,54 +905,75 @@ static int
 kexec(char *path, char **argv)
 {
   struct proc *p = myproc();
-  struct inode *ip = 0;
-  struct elfhdr elf;
-  struct proghdr ph;
-  pagetable_t newpt = 0;
-  struct trapframe newtf;
-  uint64 newsz = 0;
-  uint64 ustack[MAXARG + 1];
-  int argc = 0;
-  int inode_locked = 0;
-  int in_op = 0;
+  struct inode *ip = 0;       // path 对应的 ELF 文件 inode。
+  struct elfhdr elf;          // ELF 总头，描述入口地址和程序头表。
+  struct proghdr ph;          // 循环读取时暂存一个 ELF 程序段描述。
+  pagetable_t newpt = 0;      // 旁路构造的新用户页表，成功前不替换 p->pagetable。
+  struct trapframe newtf;     // 旁路构造的新用户寄存器现场。
+  uint64 newsz = 0;           // 新 ELF 各可加载段覆盖到的最高用户地址。
+  uint64 ustack[MAXARG + 1];  // argv[i] 在新用户栈中的虚拟地址，末尾留 NULL。
+  int argc = 0;               // 已装入的新程序参数个数。
+  int inode_locked = 0;       // bad 路径判断 ip 是否还持有睡眠锁。
+  int in_op = 0;              // bad 路径判断是否需要与 begin_op 配对。
 
+  // 文件查找、读取及 iput 可能涉及磁盘，统一放入文件系统事务边界。
   begin_op();
   in_op = 1;
+
+  // 逐级解析路径，得到 ELF 文件的内存 inode 引用；此时尚未持 inode 锁。
   if ((ip = namei(path)) == 0)
     goto bad;
+
+  // 锁住 inode；若 ip->valid==0，ilock 还会从磁盘延迟装入 dinode 内容。
   ilock(ip);
   inode_locked = 1;
+
+  // 文件头和程序头表必须完整、数量受限且偏移计算不回绕。
+  // readi 的 user_dst=0 表示目标 &elf 是内核地址，直接拷入内核栈变量。
   if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf) ||
       elf.magic != ELF_MAGIC || elf.phnum > 64 ||
       elf.phoff + (uint64)elf.phnum * sizeof(ph) < elf.phoff)
     goto bad;
 
+  // 只创建新地址空间框架；旧 p->pagetable 仍是当前进程的正式页表。
   newpt = vm_new_user(p->trapframe);
   if (!newpt)
     goto bad;
+
+  // 新现场从全零开始，防止旧程序寄存器值泄漏到新程序。
   memzero(&newtf, sizeof(newtf));
 
+  // ELF 程序头表逐项描述代码段、数据段等；只装载 PT_LOAD 段。
   for (int i = 0; i < elf.phnum; i++) {
+    // 程序头 i 在 ELF 文件中的字节偏移。
     uint64 off = elf.phoff + (uint64)i * sizeof(ph);
     if (readi(ip, 0, (uint64)&ph, (uint)off, sizeof(ph)) != sizeof(ph))
       goto bad;
     if (ph.type != ELF_PROG_LOAD)
       continue;
+
+    // 为 memsz 分配清零页、按 ELF flags 设置 R/W/X，再把 filesz 内容
+    // 从 inode 复制到对应用户页；filesz..memsz 的零区自然成为 .bss。
     if (load_elf_segment(newpt, ip, &ph, &newsz) < 0)
       goto bad;
   }
 
+  // sret 的第一条用户指令必须落在有效、用户可访问且可执行的叶子页。
   pte_t *entry = walk(newpt, elf.entry, 0);
   if (!entry || !(*entry & PTE_V) || !(*entry & PTE_U) ||
       !(*entry & PTE_X))
     goto bad;
 
+  // ELF 文件读取结束后尽早释放 inode 和日志事务，再构造用户参数栈。
+  // iunlockput = iunlock + iput；随后把 ip 清零，避免 bad 路径重复释放。
   iunlockput(ip);
   ip = 0;
   inode_locked = 0;
   end_op();
   in_op = 0;
 
+  // 固定用户栈位于 USER_STACK_PAGE；其下一页为空洞，形成保护页。
+  // stack_pa 在映射成功后归 newpt 所有，失败时则由当前分支直接释放。
   uint64 stack_pa = (uint64)kalloc();
   if (!stack_pa || vm_map(newpt, USER_STACK_PAGE, PGSIZE, stack_pa,
                           PTE_U | PTE_R | PTE_W) < 0) {
@@ -979,19 +982,25 @@ kexec(char *path, char **argv)
     goto bad;
   }
 
+  // 栈从 USER_STACK_TOP 向低地址增长；先逐个放参数字符串。
   uint64 sp = USER_STACK_TOP;
   for (argc = 0; argv[argc]; argc++) {
+    // argv 必须在 MAXARG 内以 NULL 结束，防止无限扫描和栈数组越界。
     if (argc >= MAXARG)
       goto bad;
     uint64 len = strlen(argv[argc]) + 1;
+    // 连当前字符串都放不下时直接失败，不允许越过用户栈底。
     if (len > sp - USER_STACK_PAGE)
       goto bad;
+    // 字符串从高地址向下压栈，每次保持 RISC-V ABI 的 16 字节对齐。
     sp = (sp - len) & ~0xfUL;
     if (sp < USER_STACK_PAGE ||
         copyout_pt(newpt, sp, argv[argc], len) < 0)
       goto bad;
+    // 记录该字符串在新地址空间里的用户虚拟地址，稍后组成 argv[]。
     ustack[argc] = sp;
   }
+  // argv 末尾必须有 NULL 哨兵，随后整体复制指针数组。
   ustack[argc] = 0;
   uint64 argv_size = (uint64)(argc + 1) * sizeof(uint64);
   if (argv_size > sp - USER_STACK_PAGE)
@@ -1001,11 +1010,14 @@ kexec(char *path, char **argv)
       copyout_pt(newpt, sp, ustack, argv_size) < 0)
     goto bad;
 
+  // 构造 sret 后新程序能看到的最小用户现场：
+  //   epc = ELF入口；sp = 新栈顶；a0/a1 = main(argc, argv) 参数。
   newtf.epc = elf.entry;
   newtf.sp = sp;
   newtf.a0 = argc;
   newtf.a1 = sp;
 
+  // 唯一提交点：先保存旧对象，再切换 PCB/现场，最后释放旧地址空间。
   pagetable_t oldpt = p->pagetable;
   uint64 oldsz = p->sz;
   p->pagetable = newpt;
@@ -1013,19 +1025,25 @@ kexec(char *path, char **argv)
   p->base = newsz;
   *p->trapframe = newtf;
   set_name(p, path);
+
+  // 让本核记录新的活动用户页表，随后旧页表才可以安全销毁。
   vm_set_user_pagetable(newpt);
   vm_free_user(oldpt, oldsz);
   return argc;
 
 bad:
+  // 按资源所属层逆序回滚；所有标志位用于避免重复解锁或结束事务。
   if (ip) {
+    // namei 成功但 ilock 尚未完成时只 iput；已经锁住时必须先解锁。
     if (inode_locked)
       iunlockput(ip);
     else
       iput(ip);
   }
+  // begin_op 成功后，无论后续在哪里失败都必须保证恰好一次 end_op。
   if (in_op)
     end_op();
+  // newpt 从未提交给 p，因此失败时只需释放这张临时页表及其物理页。
   if (newpt)
     vm_free_user(newpt, newsz);
   return -1;
@@ -1040,6 +1058,10 @@ proc_exec(uint64 name_addr, uint64 argv_addr)
   uint64 used = 0;
   int argc;
 
+  /*
+   * 必须在旧用户页表仍有效时，把 path、argv[] 和每个字符串复制为
+   * 内核快照；若只保存用户指针，kexec 切页表后地址含义会改变。
+   */
   if (copyinstr(path, name_addr, sizeof(path)) < 0)
     return -1;
   arg_page = kalloc();
@@ -1047,6 +1069,7 @@ proc_exec(uint64 name_addr, uint64 argv_addr)
     return -1;
 
   for (argc = 0; argc < MAXARG; argc++) {
+    // 对指针数组下标计算做回绕检查，并逐项安全读取旧用户地址空间。
     uint64 slot = argv_addr + (uint64)argc * sizeof(uint64);
     uint64 uarg;
     if (slot < argv_addr || copyin(&uarg, slot, sizeof(uarg)) < 0)
@@ -1175,27 +1198,14 @@ proc_settickets(int tickets_value)
   return 0;
 }
 
-// 时钟中断处理函数：每个 TIMER_INTERVAL 触发一次（由 stimecmp 到期引起）。
-// 职责：
-//   ① re-arm stimecmp：清 STIP、设定下一次闹钟（不做会中断风暴）；
-//   ② ticks++ 并 wakeup(&ticks)：推进全局时钟、唤醒所有基于 ticks 睡眠的进程；
-//   ③ 策略 9 下统计就绪进程的 wait_ticks：用于老化（aging），避免饥饿。
-// 注意：本函数在关中断状态下运行（trap 里进来时中断已被硬件关），
-// 并在持有 ticks_lock 期间完成所有操作。
+
 void
 clockintr(void)
 {
   // ---- ① 重新上发条 ----
-  // 把 stimecmp 推到"现在 + 一个间隔"。因为硬件是单次触发（one-shot），
-  // 不 re-arm 的话 time >= stimecmp 永远成立，STIP 一直为 1，
-  // 一返回用户态就立刻再次进 trap → 中断风暴。
-  // 写一个大于当前 time 的值，硬件比较结果变成 time < stimecmp，
-  // 从而自动把 sip.STIP 清 0。
   w_stimecmp(r_time() + TIMER_INTERVAL);
 
   // ---- ② 加锁保护 ticks 和相关操作 ----
-  // ticks_lock 保护 ticks 计数器，也保护下面策略 9 对 proc[] 的遍历统计
-  // （虽然遍历时对每个 p 还会单独 acquire p->lock，这里主要保护 ticks 本身）。
   acquire(&ticks_lock);
 
   ticks++;              // 全局时钟 tick 加一（所有进程共享）
@@ -1203,9 +1213,6 @@ clockintr(void)
                         // 典型用途：nanosleep/sleep(n) 的实现基于 ticks 变化
 
   // ---- ③ LAB4 策略 9：统计就绪进程的等待时间（用于老化）----
-  // 目的：为长时间处于 RUNNABLE 但一直没被选中的进程累积 wait_ticks，
-  // 调度器据此提升其优先级/增加票数，避免饥饿。
-  // 只统计其他 RUNNABLE 进程（跳过自己：current 正在跑，没在"等待"）。
   if (LAB4_POLICY_ID == 9) {
     struct proc *current = myproc();
     for (struct proc *p = proc; p < &proc[NPROC]; p++) {
@@ -1224,16 +1231,8 @@ clockintr(void)
 void
 timerinit(void)
 {
-  // 设置"下一次时钟中断触发时刻"：当前时间 + TIMER_INTERVAL。
-  // stimecmp 是 Sstc 扩展提供的 supervisor 级定时比较寄存器；
-  // 当 time 寄存器的值 >= stimecmp 时，CPU 会触发一次 supervisor 定时器中断（STIP）。
   w_stimecmp(r_time() + TIMER_INTERVAL);
 
-  // 打开 supervisor 定时器中断使能位：
-  // r_sie() 读当前 supervisor 中断使能寄存器（sie），
-  // SIE_STIE 是其中"supervisor timer interrupt enable"那一位。
-  // 只有该位置 1，且 sstatus.SIE（全局中断使能）也为 1 时，
-  // 上面设定的定时中断才会真正递送到 S 态（进入 trap / kernelvec）。
   w_sie(r_sie() | SIE_STIE);
 }
 

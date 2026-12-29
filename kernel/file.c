@@ -1,8 +1,3 @@
-// file.c —— 系统打开文件表管理与文件读写分发（lab6 阶段四支撑脚手架）
-//
-// 说明：本文件封装全局打开文件表 ftable[NFILE] 与 CONSOLE 设备读写转接。
-// 其中 filewrite() 已内置与个性化参数 LAB6_BUF_SLOTS（8..16）及 LAB6_LOG_BLOCKS（24..39）
-// 协同的分块写入逻辑，确保单笔子事务固定的脏块数不超过 LOG_PIN_CAP。
 #include "types.h"
 #include "riscv.h"
 #include "defs.h"
@@ -28,6 +23,7 @@ struct {
 static int
 console_dev_read(int user_dst, uint64 dst, int n)
 {
+  // 业务控制台锁不跨 copyout；先读到短内核缓冲，再安全复制到用户页表。
   char buf[128];
   int done = 0;
   (void)user_dst;
@@ -50,6 +46,7 @@ console_dev_read(int user_dst, uint64 dst, int n)
 static int
 console_dev_write(int user_src, uint64 src, int n)
 {
+  // 分段 copyin 防止直接解引用用户指针，也限制单次内核栈占用。
   char buf[128];
   int done = 0;
   (void)user_src;
@@ -117,6 +114,7 @@ fileclose(struct file *f)
     release(&ftable.lock);
     return;
   }
+  // 锁内摘除全局槽位，锁外再执行可能睡眠的 inode 日志事务。
   ff = *f;
   f->ref = 0;
   f->type = FD_NONE;
@@ -153,65 +151,96 @@ fileread(struct file *f, uint64 addr, int n)
 {
   int r = 0;
 
+  // 文件不可读则直接失败
   if (f->readable == 0)
     return -1;
 
   if (f->type == FD_DEVICE) {
+    // 设备文件：检查主设备号合法且已注册 read 回调，再分派给驱动
     if (f->major < 0 || f->major >= NDEV || !devsw[f->major].read)
       return -1;
-    r = devsw[f->major].read(1, addr, n);
+    r = devsw[f->major].read(1, addr, n);   // 1 表示用户态缓冲区
   } else if (f->type == FD_INODE) {
+    // 普通文件：加 inode 锁后从偏移 f->off 读入
     ilock(f->ip);
     if ((r = readi(f->ip, 1, addr, f->off, n)) > 0)
-      f->off += r;
+      f->off += r;                          // 读成功则推进文件偏移
     iunlock(f->ip);
   } else {
     panic("fileread");
   }
 
-  return r;
+  return r;   // 返回实际读取字节数，失败为 -1
 }
 
-// 向文件 f 写入来自用户虚拟地址 addr 的 n 字节数据。
-// 当 LAB6_BUF_SLOTS == 8（OP_MAX_BLOCKS == 5）时，单笔子事务按块边界切分，至多修改 4 个磁盘块。
 int
 filewrite(struct file *f, uint64 addr, int n)
 {
+  // r   : 本次 writei 实际写入的字节数
+  // ret : 最终返回值
   int r, ret = 0;
 
+  // 权限检查：不可写的 file 直接拒绝。
   if (f->writable == 0)
     return -1;
 
   if (f->type == FD_DEVICE) {
+    // ===== 设备文件：分派给设备驱动 =====
     if (f->major < 0 || f->major >= NDEV || !devsw[f->major].write)
       return -1;
+
     ret = devsw[f->major].write(1, addr, n);
+
   } else if (f->type == FD_INODE) {
+    // ===== 普通文件：走 writei，按事务预算切分 =====
     int max = ((OP_MAX_BLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+
+    // i 是"已写入的字节数"，循环直到写满 n 或出错。
     int i = 0;
     while (i < n) {
+      // n1 是本次子事务打算写的字节数，先假设"剩下的都写"。
       int n1 = n - i;
+
       if (max > 0) {
+        // 预算足够支持整块写：把 n1 限制在 max 以内。
+        // 这是"按块数切分"——每个子事务最多碰 max/BSIZE 个数据块。
         if (n1 > max)
           n1 = max;
       } else {
+        // 预算太紧（max == 0），退化成"按当前块剩余空间切分"。
         int rem = BSIZE - (f->off % BSIZE);
         if (n1 > rem)
           n1 = rem;
       }
 
+      // 为本次子事务开启一个独立事务。
       begin_op();
+
+      // 加 inode 锁，保护 writei 期间的 size/addrs 修改。
       ilock(f->ip);
+
+      // 调用 writei 写数据。
       if ((r = writei(f->ip, 1, addr + i, f->off, n1)) > 0)
+        // 只有写成功才推进偏移。
         f->off += r;
+
+      // 释放 inode 锁（不 iput，引用还在 f->ip 里）。
       iunlock(f->ip);
+
+      // 结束子事务：提交日志、install_trans、清头。
       end_op();
 
+      // 如果实际写的不是计划写的（writei 失败或部分成功），
+      // 停止循环，不再继续后续子事务。
       if (r != n1)
         break;
+
+      // 推进已写字节数。
       i += r;
     }
+
     ret = (i == n ? n : -1);
+
   } else {
     panic("filewrite");
   }

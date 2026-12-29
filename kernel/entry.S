@@ -1,12 +1,3 @@
-/*
- * Lab1 启动入口路径。
- *
- * QEMU 从 0x80000000 开始执行内核的第一条指令，初始处于 M 态。
- * 准备机器状态期间保持中断关闭，然后通过 mret 在 start() 处进入
- * S 态。本实验只有 hart 0 使用启动栈，其他 hart 暂时停车，直到
- * 后续实验加入 SMP 支持。
- */
-
 #include "course_sid.h"
 
 .section .text.entry
@@ -48,16 +39,6 @@ machine_trap:
 .globl supervisor_trap
 .type supervisor_trap, @function
 supervisor_trap:
-	# LAB3：内核态 trap 入口。与用户态 uservec 不同，这里已经在内核
-	# 页表和内核栈环境中，因此只需保存通用寄存器后调用 kerneltrap。
-        # LAB3：该入口由内核页表中的 stvec 使用，用户态 trap 由
-        # kernel/trampoline.S 的 uservec 处理；两者不能混用。
-        # LAB2-STAGE3：
-        # 这里处理 S 态内核代码运行期间到来的外部中断，例如
-        # sys_read() 在 WFI 中等待键盘输入时收到的 UART 中断。
-        #
-        # 硬件只自动保存 sepc/scause/sstatus，不会保存通用寄存器；
-        # 先在当前内核栈上保存完整现场，再调用 kerneltrap()。
         addi    sp, sp, -256
         sd      ra, 0(sp)
         sd      gp, 8(sp)
@@ -125,10 +106,6 @@ supervisor_trap:
         addi    sp, sp, 256
         sret
 
-# LAB2-STAGE1：
-# 这是阶段一保留的最小 ecall 往返程序，专门验证：
-#   用户态 ecall -> uservec -> usertrap -> usertrapret -> userret -> sret。
-# 阶段二的入口在下面另行定义，避免排障时丢失阶段一基线。
 .section .text.stage1_user
 .align 2
 .globl stage1_user_entry
@@ -146,12 +123,6 @@ stage1_user_entry:
         # 阶段一返回用户态后停在普通跳转循环中。
         j       .Lstage1_user_wait
 
-# LAB2-STAGE2：
-# 阶段二用户态自测按真实 RISC-V syscall ABI 依次执行：
-#   getpid() -> write(1, message, length) -> 未知系统调用 -> exit(0)
-#
-# 每次 ecall 之前，调用号写入 a7，参数写入 a0-a2；uservec 会把它们
-# 保存到 trapframe，syscall.c 再从 trapframe 取出并写回返回值 a0。
 .section .text.stage2_user
 .align 2
 # 消息 "stage2: write says hi\n" 不包含结尾 '\0' 时正好是 22 字节。
@@ -159,34 +130,25 @@ stage1_user_entry:
 .globl stage2_user_entry
 .type stage2_user_entry, @function
 stage2_user_entry:
-        # LAB2-STAGE2：getpid()，无参数，返回值由内核写回 a0。
         li      a7, 11
         ecall
 
-        # LAB2-STAGE2：write(1, stage2_message, STAGE2_MESSAGE_LEN)。
-        # a0=标准输出 fd，a1=用户缓冲区地址，a2=有效字节数。
         li      a0, 1
         la      a1, stage2_message
         li      a2, STAGE2_MESSAGE_LEN
         li      a7, 16
         ecall
 
-        # LAB2-STAGE2：非法调用仍必须返回 -1，作为容错回归检查。
         li      a7, 99
         ecall
 
-        # LAB2-STAGE2：exit(0) 不返回用户态，内核停在自测终点。
         li      a0, 0
         li      a7, 2
         ecall
 
-        # 理论上 exit 不返回；若实现错误，进入安全死循环而非乱跑。
 .Lstage2_user_wait:
         j       .Lstage2_user_wait
 
-# LAB2-STAGE3：
-# 阶段三用户态自测调用 read(0, buf, 64)，从 UART 行缓冲读到一行后，
-# 再调用 write(1, buf, n) 原样回显，最后 exit(0)。
 .section .text.stage3_user
 .align 2
 .globl stage3_user_entry
@@ -199,7 +161,6 @@ stage3_user_entry:
         li      a7, 5
         ecall
 
-        # 将 read 返回的字节数暂存到 t0，准备组成 write 参数。
         mv      t0, a0
         blez    t0, .Lstage3_exit
         li      a0, 1

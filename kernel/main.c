@@ -1,12 +1,3 @@
-/*
- * Lab1 的 S 态入口和确定性自检输出。
- *
- * start() 中执行 mret 后，CPU 会从这里开始执行；
- * 本函数负责输出个性化 Banner、printf 边界测试，并启动 Lab2。
- */
-
-/* 基础类型定义。 */
-/* LAB3：main 在完成 UART/PLIC 初始化后，负责启动内核页表和用户页表。 */
 #include "types.h"
 #include "memlayout.h"
 
@@ -41,10 +32,6 @@ extern char kernel_end[];
 static void
 allocator_selftest_main(void)
 {
-  /*
-   * 先把所有可用页全部取出，再逐页检查：数量、4KB 对齐和清零语义。
-   * 之后按链表指针释放，验证 kfree 能恢复原始空闲页数量。
-   */
   void *held = 0;
   uint64 count = 0;
   uint64 expected = 0;
@@ -90,10 +77,6 @@ stage2_selftest_fail(void)
 static void
 pagetable_selftest_main(void)
 {
-  /*
-   * 第一部分验证多级索引、叶子权限、重复映射拒绝和正常拆除；
-   * 第二部分故意把空闲页耗尽，验证 mappages 中途失败时能够回滚。
-   */
   pagetable_t pt = kalloc();
   uint64 pages[4];
   uint64 vas[3] = {0x0000, 0x200000, 0x400000};
@@ -270,10 +253,6 @@ __attribute__((noreturn)) void
 main(void)
 {
   /*
-   * 启动顺序：先输出 Lab1 Banner，再初始化设备；设备初始化完成后
-   * trap_init 才会开启内核页表，最后建立 sh 的用户地址空间并 sret。
-   */
-  /*
    * 输出个性化 Banner。
    * 学号超过 32 位，因此使用 %ld 和 long，避免被截断。
    * 2024302111084 % 97 = 68 = 0x44。
@@ -288,21 +267,7 @@ main(void)
 
   /* 协议 2 在这里输出校验和，协议 0/1 下不会产生额外字符。 */
   console_protocol_finish();
-
-  /*
-   * LAB2-STAGE1 / LAB2-STAGE3：
-   * start.c 执行 mret 后，main() 仍然运行在 S 态。
-   * trap_init() 建立最小的用户/内核地址空间，并填写 trapframe 的
-   * 内核侧字段；随后 main() 填写用户侧初始字段，再由 usertrapret()
-   * 进入 trampoline/userret。
-   */
   printf("lab6: loading user programs from fs.img\n");
-  /*
-   * LAB2-STAGE3：当前仍处于 satp=0 的启动直映阶段，先完成一次
-   * UART/PLIC 硬件初始化；随后 trap_init() 切换到带 MMIO 映射的
-   * 内核页表，运行期中断处理再通过该页表访问同一组寄存器。
-   */
-  /* 分页开启前先完成设备初始化，之后 MMIO 由内核页表映射。 */
   uart_init();
   plic_init();
 
@@ -326,11 +291,6 @@ main(void)
   kernel_pagetable_selftest_main();
 #endif
 
-  /*
-   * LAB2-STAGE3：
-   * satp 已切到内核页表，UART 和 PLIC 的 MMIO 映射现在可用；
-   * 打开 S 态外部中断后，第一次 sret 就能进入用户 read。
-   */
   procinit();
   binit();
   iinit();
@@ -340,12 +300,6 @@ main(void)
   timerinit();
   w_sie(r_sie() | SIE_SEIE | SIE_STIE);//S 态外部中断使能&S 态定时器中断使能
 
-  /*
-   * LAB2-STAGE4：
-   * 自动化注入脚本仍使用 "$ " 作为启动探针，因此保留一个原始
-   * 提示作为“内核已经完成初始化”的标记。真正进入用户态后，
-   * gifts/user/sh.c 会输出它自己的 "sh> " 提示。
-   */
   console_puts_raw("$ ");
 #ifdef LAB3_STAGE4_SELFTEST
   user_pagetable_selftest_main();

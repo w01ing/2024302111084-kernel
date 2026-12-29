@@ -559,8 +559,10 @@ static int map_kernel(void) {
   }
   if (vm_map(kernel_pt_store, UART0, PGSIZE, UART0, PTE_R|PTE_W) < 0)
     return -1;
+  // Lab 6 VirtIO 队列通知、状态和中断确认均通过该 MMIO 页访问。
   if (vm_map(kernel_pt_store, VIRTIO0, PGSIZE, VIRTIO0, PTE_R|PTE_W) < 0)
     return -1;
+  // SiFive test 设备供 crash_at 写入复位魔数，模拟断电后从 fs.img 重启。
   if (vm_map(kernel_pt_store, 0x100000UL, PGSIZE, 0x100000UL,
              PTE_R|PTE_W) < 0)
     return -1;
